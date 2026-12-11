@@ -1,0 +1,2333 @@
+From c1450657f647f6e42e49f0a8d79f2d68c0eb55f4 Mon Sep 17 00:00:00 2001
+From: Contributor <contributor@example.invalid>
+Date: Thu, 10 Dec 2026 21:48:13 -0800
+Subject: [PATCH] X4: define every export store's value before its store
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The converter packs an element's component stores into one vector store at
+the first component's position. With conversion and store interleaved, a
+later component's conversion is defined after that store, and Apple's
+compiler crashes on the AIR. Compute every value first, then emit the
+stores in the same order, in the same guarded block.
+---
+ crates/victory-gpu/Cargo.toml                 |  10 +
+ crates/victory-gpu/examples/e4-d7.rs          |   5 +
+ crates/victory-gpu/src/e4d7.rs                | 580 +++++++++++
+ crates/victory-gpu/src/lib.rs                 |   2 +
+ crates/victory-gpu/src/pipeline/host.rs       |  24 +-
+ crates/victory-shader/Cargo.toml              |  21 +
+ crates/victory-shader/examples/e4-features.rs | 132 +++
+ crates/victory-shader/examples/e4-offline.rs  | 192 ++++
+ crates/victory-shader/examples/e4-stores.rs   | 109 +++
+ crates/victory-shader/src/emit/bitcode.rs     |  57 ++
+ crates/victory-shader/src/emit/lower.rs       | 914 ++++++++++++++++--
+ crates/victory-shader/src/emit/mod.rs         |  16 +
+ crates/victory-shader/src/emit/shader.rs      |   6 +
+ 13 files changed, 1970 insertions(+), 98 deletions(-)
+ create mode 100644 crates/victory-gpu/examples/e4-d7.rs
+ create mode 100644 crates/victory-gpu/src/e4d7.rs
+ create mode 100644 crates/victory-shader/examples/e4-features.rs
+ create mode 100644 crates/victory-shader/examples/e4-offline.rs
+ create mode 100644 crates/victory-shader/examples/e4-stores.rs
+
+diff --git a/crates/victory-gpu/Cargo.toml b/crates/victory-gpu/Cargo.toml
+index 1d70373..490e0b8 100644
+--- a/crates/victory-gpu/Cargo.toml
++++ b/crates/victory-gpu/Cargo.toml
+@@ -26,6 +26,16 @@ tempfile.workspace = true
+ [features]
+ # Debugging switches (frame capture, the host debug layer, per-draw data).
+ diagnostics = []
++# E4 D: the offline mesh-pipeline create harness (`examples/e4-d7.rs`).
++e4-d7 = []
++# E4 X1: the harness with the translator's output knockout (a test switch).
++e4-knockout = ["victory-shader/e4-knockout"]
++# E4 X2a step 2: mesh output stores right after their values.
++e4-early-stores = ["victory-shader/e4-early-stores"]
++# E4 X3b: variant R on top of P (a harness switch).
++e4-early-stores-r = ["e4-early-stores", "victory-shader/e4-early-stores-r"]
++# E4 X2b: padded mesh outputs (`E4_PAD`).
++e4-pad = ["victory-shader/e4-pad"]
+ 
+ [lints]
+ workspace = true
+diff --git a/crates/victory-gpu/examples/e4-d7.rs b/crates/victory-gpu/examples/e4-d7.rs
+new file mode 100644
+index 0000000..8247414
+--- /dev/null
++++ b/crates/victory-gpu/examples/e4-d7.rs
+@@ -0,0 +1,5 @@
++//! E4 D's binary: the offline mesh-pipeline create harness, one process per
++//! pass (`victory_gpu::e4d7`; build with `--features e4-d7`).
++fn main() {
++    std::process::exit(victory_gpu::e4d7::run());
++}
+diff --git a/crates/victory-gpu/src/e4d7.rs b/crates/victory-gpu/src/e4d7.rs
+new file mode 100644
+index 0000000..a94b027
+--- /dev/null
++++ b/crates/victory-gpu/src/e4d7.rs
+@@ -0,0 +1,580 @@
++//! E4 D: an offline mesh-pipeline create harness (feature `e4-d7`).
++//!
++//! Creates mesh+pixel host pipelines from containers kept in a pipeline book,
++//! with no title: VIctory's own root signature and mesh pipeline stream
++//! (`pipeline::host`), the book's shaders, and a graphics state only where the
++//! book has none - D3D12's defaults as [`crate::pipeline::host`] gives them,
++//! a sample count of one, and render target formats from the pixel program's
++//! own `PSV0` output signature. The stream form carries no `CACHED_PSO`
++//! subobject, and `VICTORY_LIBRARY=0` (set by the driver) keeps every create
++//! out of the pipeline library: nothing is loaded and nothing is stored.
++//!
++//! Each create is timed. A pass is one process over the whole list, resumed
++//! after a crash: the driver restarts it with `from=<index>` after the last
++//! index the pass printed.
++//!
++//! usage: e4-d7 <known-shaders.bin> <pairs.txt> <pass> [from]
++//!
++//! `E4_FORCE_LINK=1`: every mesh is translated linked with its pixel shader
++//! (`translate_linked`), the pruned form the title's over-budget meshes take.
++
++use std::collections::BTreeMap;
++use std::io::Write;
++use std::time::{Duration, Instant};
++
++use victory_shader::emit::{self, HostShader};
++use victory_shader::{Container, FourCC};
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::Win32::Graphics::Dxgi::Common::*;
++
++use crate::host::host;
++use crate::pipeline::host::{e4_state, mesh_pipeline, root_signature};
++
++/// Why a create did not happen or did not finish.
++enum Fail {
++    Book(String),
++    Translate(String),
++    Root(windows::core::Error),
++    Create(windows::core::Error),
++}
++
++impl Fail {
++    fn text(&self) -> String {
++        match self {
++            Fail::Book(s) | Fail::Translate(s) => s.clone(),
++            Fail::Root(e) | Fail::Create(e) => e.message(),
++        }
++    }
++
++    fn hresult(&self) -> String {
++        match self {
++            Fail::Root(e) | Fail::Create(e) => format!("0x{:08X}", e.code().0),
++            _ => "-".to_owned(),
++        }
++    }
++}
++
++/// The book's shader records: stage, BLAKE3, length, container.
++fn read_book(bytes: &[u8]) -> BTreeMap<[u8; 8], (u8, Vec<u8>)> {
++    let mut out = BTreeMap::new();
++    let mut at = 0usize;
++    while at + 37 <= bytes.len() {
++        let stage = bytes[at];
++        let mut hash = [0u8; 8];
++        hash.copy_from_slice(&bytes[at + 1..at + 9]);
++        let len = u32::from_le_bytes(bytes[at + 33..at + 37].try_into().unwrap()) as usize;
++        if at + 37 + len > bytes.len() {
++            break;
++        }
++        out.entry(hash)
++            .or_insert((stage, bytes[at + 37..at + 37 + len].to_vec()));
++        at += 37 + len;
++    }
++    out
++}
++
++fn hash_bytes(hex: &str) -> Option<[u8; 8]> {
++    let hex = hex.trim();
++    if hex.len() != 16 {
++        return None;
++    }
++    let mut out = [0u8; 8];
++    for (i, byte) in out.iter_mut().enumerate() {
++        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
++    }
++    Some(out)
++}
++
++fn container<'a>(book: &'a BTreeMap<[u8; 8], (u8, Vec<u8>)>, hash: &str) -> Result<&'a [u8], Fail> {
++    hash_bytes(hash)
++        .and_then(|h| book.get(&h))
++        .map(|(_, b)| &b[..])
++        .ok_or_else(|| Fail::Book(format!("{hash} not in the book")))
++}
++
++/// A DXGI format for one pixel-shader output element, from `PSV0`'s own
++/// component type and component count (3 f32, 2 i32, 1 u32/bool).
++fn format(comp: u8, cols: u8) -> DXGI_FORMAT {
++    match (comp, cols) {
++        (3, 4) => DXGI_FORMAT_R32G32B32A32_FLOAT,
++        (3, 3) => DXGI_FORMAT_R32G32B32_FLOAT,
++        (3, 2) => DXGI_FORMAT_R32G32_FLOAT,
++        (3, 1) => DXGI_FORMAT_R32_FLOAT,
++        (2, 4) => DXGI_FORMAT_R32G32B32A32_SINT,
++        (2, 3) => DXGI_FORMAT_R32G32B32_SINT,
++        (2, 2) => DXGI_FORMAT_R32G32_SINT,
++        (2, 1) => DXGI_FORMAT_R32_SINT,
++        (1, 4) => DXGI_FORMAT_R32G32B32A32_UINT,
++        (1, 3) => DXGI_FORMAT_R32G32B32_UINT,
++        (1, 2) => DXGI_FORMAT_R32G32_UINT,
++        (1, 1) => DXGI_FORMAT_R32_UINT,
++        _ => DXGI_FORMAT_UNKNOWN,
++    }
++}
++
++/// The `SV_Target` outputs of a program's `PSV0`, as (register, format).
++///
++/// The layout read here is the one `victory_shader::emit` writes (container.rs
++/// `psv`): a 4-byte info size, the info block, the binding count and (when
++/// non-zero) a stride then the bindings, the names, the semantic indices, a
++/// 16-byte element stride and the elements. Each element is 16 bytes: name,
++/// index, then `[1, register, 0x40 | col << 4 | cols, kind, comp, interp, 0,
++/// 0]`. An element is a render target when its kind is 16 (DXIL `SV_Target`).
++fn psv_targets(dxil: &[u8]) -> Vec<(u32, DXGI_FORMAT)> {
++    let Ok(c) = Container::parse(dxil) else {
++        return Vec::new();
++    };
++    let Some(part) = c.part(FourCC::PSV0) else {
++        return Vec::new();
++    };
++    let b = part.data;
++    let word = |at: usize| -> Option<u32> {
++        b.get(at..at + 4)
++            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
++    };
++    let read = || -> Option<Vec<(u32, DXGI_FORMAT)>> {
++        // The info block starts at 4, so its `inputs`, `outputs` and `prims`
++        // counts (info bytes 28, 29, 30) are at 32, 33 and 34.
++        let info = word(0)? as usize;
++        let elements = *b.get(32)? as usize + *b.get(33)? as usize + *b.get(34)? as usize;
++        let mut at = 4 + info;
++        let bindings = word(at)? as usize;
++        at += 4;
++        if bindings > 0 {
++            // A stride word, then the bindings of that stride.
++            at += 4 + word(at)? as usize * bindings;
++        }
++        at += 4 + word(at)? as usize;
++        at += 4 + 4 * word(at)? as usize;
++        let stride = word(at)? as usize;
++        at += 4;
++        if stride < 16 {
++            return None;
++        }
++        let mut out: Vec<(u32, DXGI_FORMAT)> = Vec::new();
++        for i in 0..elements {
++            let e = b.get(at + stride * i..at + stride * i + 16)?;
++            if e[11] != 16 || e[10] & 0x40 == 0 {
++                continue;
++            }
++            let f = format(e[12], e[10] & 0x0f);
++            if f != DXGI_FORMAT_UNKNOWN {
++                out.push((u32::from(e[9]), f));
++            }
++        }
++        Some(out)
++    };
++    read().unwrap_or_default()
++}
++
++/// Every element of a program's `PSV0` signature, in order, as
++/// (kind, name, semantic index, columns): the list `E4_KNOCKOUT` names are
++/// taken from. Same layout walk as [`psv_targets`].
++fn psv_elements(dxil: &[u8]) -> Vec<(u8, String, u32, u8)> {
++    let Ok(c) = Container::parse(dxil) else {
++        return Vec::new();
++    };
++    let Some(part) = c.part(FourCC::PSV0) else {
++        return Vec::new();
++    };
++    let b = part.data;
++    let word = |at: usize| -> Option<u32> {
++        b.get(at..at + 4)
++            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
++    };
++    let read = || -> Option<Vec<(u8, String, u32, u8)>> {
++        let info = word(0)? as usize;
++        let elements = *b.get(32)? as usize + *b.get(33)? as usize + *b.get(34)? as usize;
++        let mut at = 4 + info;
++        let bindings = word(at)? as usize;
++        at += 4;
++        if bindings > 0 {
++            at += 4 + word(at)? as usize * bindings;
++        }
++        let strings = at + 4;
++        at += 4 + word(at)? as usize;
++        at += 4 + 4 * word(at)? as usize;
++        let stride = word(at)? as usize;
++        at += 4;
++        if stride < 16 || strings > b.len() {
++            return None;
++        }
++        let mut out = Vec::new();
++        for i in 0..elements {
++            let e = b.get(at + stride * i..at + stride * i + 16)?;
++            let off = u32::from_le_bytes([e[0], e[1], e[2], e[3]]) as usize;
++            let name = b.get(strings + off..)?;
++            let name = name.split(|&x| x == 0).next().unwrap_or(&[]);
++            out.push((
++                e[11],
++                String::from_utf8_lossy(name).into_owned(),
++                u32::from(e[1]),
++                e[10] & 0x0f,
++            ));
++        }
++        Some(out)
++    };
++    read().unwrap_or_default()
++}
++
++/// A short name for the formats this harness derives (DVGI's `Debug` prints
++/// the newtype, not the constant).
++fn format_name(f: DXGI_FORMAT) -> String {
++    let name = match f {
++        DXGI_FORMAT_R32G32B32A32_FLOAT => "RGBA32F",
++        DXGI_FORMAT_R32G32B32_FLOAT => "RGB32F",
++        DXGI_FORMAT_R32G32_FLOAT => "RG32F",
++        DXGI_FORMAT_R32_FLOAT => "R32F",
++        DXGI_FORMAT_R32G32B32A32_UINT => "RGBA32U",
++        DXGI_FORMAT_R32G32B32_UINT => "RGB32U",
++        DXGI_FORMAT_R32G32_UINT => "RG32U",
++        DXGI_FORMAT_R32_UINT => "R32U",
++        DXGI_FORMAT_R32G32B32A32_SINT => "RGBA32S",
++        DXGI_FORMAT_R32G32B32_SINT => "RGB32S",
++        DXGI_FORMAT_R32G32_SINT => "RG32S",
++        DXGI_FORMAT_R32_SINT => "R32S",
++        _ => return format!("{:?}", f.0),
++    };
++    name.to_owned()
++}
++
++fn targets_array(targets: &[(u32, DXGI_FORMAT)]) -> (D3D12_RT_FORMAT_ARRAY, String) {
++    let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
++    let mut count = 0u32;
++    for &(register, f) in targets {
++        if register < 8 {
++            formats[register as usize] = f;
++            count = count.max(register + 1);
++        }
++    }
++    let text = (0..count as usize)
++        .map(|i| format_name(formats[i]))
++        .collect::<Vec<_>>()
++        .join(",");
++    (
++        D3D12_RT_FORMAT_ARRAY {
++            RTFormats: formats,
++            NumRenderTargets: count,
++        },
++        text,
++    )
++}
++
++/// The root signature's parameters and samplers for the stages handed over,
++/// built as `pipeline::host` builds them for the title (root descriptors, not
++/// one-view tables: the binding style does not shape a compile).
++fn signature(
++    stages: &[(&HostShader, D3D12_SHADER_VISIBILITY)],
++    aniso: bool,
++) -> (Vec<D3D12_ROOT_PARAMETER1>, Vec<D3D12_STATIC_SAMPLER_DESC>) {
++    let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
++    let mut samplers = Vec::new();
++    for &(t, visibility) in stages {
++        let dwords = t.user_data_dwords();
++        if dwords > 0 {
++            params.push(D3D12_ROOT_PARAMETER1 {
++                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
++                Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                    Constants: D3D12_ROOT_CONSTANTS {
++                        ShaderRegister: 0,
++                        RegisterSpace: emit::USER_DATA_SPACE,
++                        Num32BitValues: dwords,
++                    },
++                },
++                ShaderVisibility: visibility,
++            });
++        }
++        for (slots, kind) in [
++            (&t.root_cbvs, D3D12_ROOT_PARAMETER_TYPE_CBV),
++            (&t.root_srvs, D3D12_ROOT_PARAMETER_TYPE_SRV),
++            (&t.root_uavs, D3D12_ROOT_PARAMETER_TYPE_UAV),
++        ] {
++            for &slot in slots {
++                params.push(D3D12_ROOT_PARAMETER1 {
++                    ParameterType: kind,
++                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
++                            ShaderRegister: u32::from(slot),
++                            RegisterSpace: emit::ROOT_CBV_SPACE,
++                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
++                        },
++                    },
++                    ShaderVisibility: visibility,
++                });
++            }
++        }
++        for (n, s) in t.static_samplers.iter().enumerate() {
++            samplers.push(D3D12_STATIC_SAMPLER_DESC {
++                Filter: D3D12_FILTER(s.filter_for_host(aniso) as i32),
++                AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
++                AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
++                AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
++                MipLODBias: s.mip_lod_bias,
++                MaxAnisotropy: s.max_anisotropy,
++                ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
++                BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
++                MinLOD: s.min_lod,
++                MaxLOD: s.max_lod,
++                ShaderRegister: n as u32,
++                RegisterSpace: emit::SAMPLER_SPACE,
++                ShaderVisibility: visibility,
++            });
++        }
++    }
++    (params, samplers)
++}
++
++/// The adapter the device is on, as `host` logs it. A run of this stack says
++/// "AMD Compatibility Mode" (D3DMetal's virtual adapter, vendor 0x1002,
++/// device 0x66af, 18186 MB), which is how the harness is shown to be on the
++/// device E4's runs were on.
++fn adapter(device: &ID3D12Device) -> String {
++    use windows::Win32::Graphics::Dxgi::{
++        CreateDXGIFactory2, IDXGIFactory4, IDXGIAdapter3, DXGI_CREATE_FACTORY_FLAGS,
++    };
++    // SAFETY: plain DXGI queries; every object is owned here.
++    let made = unsafe {
++        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
++            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
++    };
++    match made {
++        // SAFETY: the adapter is alive; the description is copied out.
++        Ok(a) => match unsafe { a.GetDesc1() } {
++            Ok(d) => format!(
++                "\"{}\" vendor=0x{:04x} device=0x{:04x} vram_mb={}",
++                String::from_utf16_lossy(&d.Description).trim_end_matches('\0'),
++                d.VendorId,
++                d.DeviceId,
++                d.DedicatedVideoMemory >> 20
++            ),
++            Err(e) => format!("no description: {e}"),
++        },
++        Err(e) => format!("no adapter: {e}"),
++    }
++}
++
++/// `true` when the host takes anisotropic filtering with point mips (the one
++/// host feature the static samplers are shaped by).
++fn aniso_point_mip(device: &ID3D12Device) -> bool {
++    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
++    // SAFETY: the feature query writes the structure of the given size.
++    let ok = unsafe {
++        device.CheckFeatureSupport(
++            D3D12_FEATURE_D3D12_OPTIONS19,
++            (&raw mut options).cast(),
++            std::mem::size_of_val(&options) as u32,
++        )
++    }
++    .is_ok();
++    ok && options.AnisoFilterWithPointMipSupported.as_bool()
++}
++
++/// One create: root signature, state, then the mesh pipeline stream.
++///
++/// `attach_pixel` false: the pixel partner's render target formats and its
++/// static samplers stay, but the stream carries no PS (X0c, which separates
++/// "a pixel program in the pipeline" from "render targets in the state").
++fn make(
++    device: &ID3D12Device,
++    ms: &HostShader,
++    ps: Option<&HostShader>,
++    aniso: bool,
++    attach_pixel: bool,
++    name: &str,
++) -> Result<Duration, (Option<Duration>, Fail)> {
++    let mut stages: Vec<(&HostShader, D3D12_SHADER_VISIBILITY)> =
++        vec![(ms, D3D12_SHADER_VISIBILITY_MESH)];
++    if let Some(ps) = ps.filter(|_| attach_pixel) {
++        stages.push((ps, D3D12_SHADER_VISIBILITY_PIXEL));
++    }
++    let (params, samplers) = signature(&stages, aniso);
++    let (root, _blob) = root_signature(device, &params, &samplers, false).map_err(|e| (None, Fail::Root(e)))?;
++    let targets = ps.map_or_else(Vec::new, |ps| psv_targets(&ps.dxil));
++    let (array, _text) = targets_array(&targets);
++    // No pixel shader in the stream: a depth-only stream (X0a). The title's
++    // depth format was never recorded; D32_FLOAT is the one the depth-only
++    // draws use.
++    let depth = if targets.is_empty() {
++        DXGI_FORMAT_D32_FLOAT
++    } else {
++        DXGI_FORMAT_UNKNOWN
++    };
++    let state = e4_state(array, depth);
++    let code = |t: &HostShader| D3D12_SHADER_BYTECODE {
++        pShaderBytecode: t.dxil.as_ptr().cast(),
++        BytecodeLength: t.dxil.len(),
++    };
++    let (ms_code, ps_code) = (
++        code(ms),
++        ps.map_or_else(D3D12_SHADER_BYTECODE::default, code),
++    );
++    let began = Instant::now();
++    match mesh_pipeline(device, &root, ms_code, ps_code, &state, false, name) {
++        Ok(pso) => {
++            let took = began.elapsed();
++            drop(pso);
++            Ok(took)
++        }
++        Err(e) => Err((Some(began.elapsed()), Fail::Create(e))),
++    }
++}
++
++/// Runs one pass. Returns 0 when the pass finished the list, 1 when it stopped
++/// short (the driver resumes from the next index), 2 on setup.
++pub fn run() -> i32 {
++    let args: Vec<String> = std::env::args().collect();
++    if args.len() < 4 {
++        eprintln!("usage: e4-d7 <known-shaders.bin> <pairs.txt> <pass> [from]");
++        return 2;
++    }
++    let book = match std::fs::read(&args[1]) {
++        Ok(b) => read_book(&b),
++        Err(e) => {
++            eprintln!("book {}: {e}", args[1]);
++            return 2;
++        }
++    };
++    let pairs_text = match std::fs::read_to_string(&args[2]) {
++        Ok(t) => t,
++        Err(e) => {
++            eprintln!("pairs {}: {e}", args[2]);
++            return 2;
++        }
++    };
++    let pairs: Vec<(String, String)> = pairs_text
++        .lines()
++        .filter(|l| !l.trim().is_empty())
++        .map(|l| {
++            let mut f = l.split_whitespace();
++            (
++                f.next().unwrap_or("-").to_owned(),
++                f.next().unwrap_or("-").to_owned(),
++            )
++        })
++        .collect();
++    let pass = args[3].clone();
++    let from: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
++    let force_link = std::env::var_os("E4_FORCE_LINK").is_some();
++
++    let Some(host) = host() else {
++        eprintln!("no host D3D12 device");
++        return 2;
++    };
++    if !host.mesh_shaders() {
++        eprintln!("the host GPU has no mesh shaders");
++        return 2;
++    }
++    // As the title's run had them (E4: "host wave lanes min=32 max=32"): raw
++    // twins at 2^21, a view heap of 2^21 slots. With the host's own wave
++    // width these settings reproduce the offline (A) DXIL byte for byte.
++    emit::set_host_max_wave(32);
++    emit::set_raw_views(1 << 21);
++    emit::set_view_heap_limit((1 << 21) - 1);
++    let aniso = aniso_point_mip(&host.device);
++    let device = host.device.clone();
++
++    // X1: the knockout set the translator reads (empty unless built with
++    // `e4-knockout` and given one), printed so each pass records it.
++    let knockout = std::env::var("E4_KNOCKOUT").unwrap_or_default();
++    // X0c: keep the pixel partner's render targets, drop its program.
++    let attach_pixel = std::env::var_os("E4_NO_PS").is_none();
++    let mut out = std::io::stdout();
++    let _ = writeln!(
++        out,
++        "PASS pass={pass} from={from} pipelines={} force_link={} aniso_point_mip={} attach_pixel={} knockout=\"{knockout}\" adapter={}",
++        pairs.len(),
++        u8::from(force_link),
++        u8::from(aniso),
++        u8::from(attach_pixel),
++        adapter(&host.device)
++    );
++    let _ = out.flush();
++
++    let (mut ok, mut err) = (0usize, 0usize);
++    let mut last = from;
++    for (i, (mesh, pixel)) in pairs.iter().enumerate().skip(from) {
++        last = i;
++        let name = format!("e4d7 {mesh} {pixel}");
++        let _ = writeln!(out, "BEGIN {i} mesh={mesh} pixel={pixel}");
++        let _ = out.flush();
++        let began = Instant::now();
++        let translated = (|| -> Result<(HostShader, Option<HostShader>), Fail> {
++            let ms_bytes = container(&book, mesh)?.to_vec();
++            let ps_bytes = if pixel == "-" {
++                None
++            } else {
++                Some(container(&book, pixel)?.to_vec())
++            };
++            if force_link {
++                let px = ps_bytes.as_deref();
++                emit::translate_linked(&ms_bytes, px)
++                    .map_err(|e| Fail::Translate(format!("linking failed: {e}")))
++            } else {
++                let ms = emit::translate(&ms_bytes)
++                    .map_err(|e| Fail::Translate(format!("mesh does not translate: {e}")))?;
++                let ps = match ps_bytes.as_deref() {
++                    Some(b) => Some(
++                        emit::translate(b)
++                            .map_err(|e| Fail::Translate(format!("pixel does not translate: {e}")))?,
++                    ),
++                    None => None,
++                };
++                Ok((ms, ps))
++            }
++        })();
++        let translate_ms = began.elapsed().as_secs_f64() * 1e3;
++        let form = if force_link { "linked" } else { "standalone" };
++        match translated {
++            Err(e) => {
++                err += 1;
++                let _ = writeln!(
++                    out,
++                    "RESULT {i} mesh={mesh} pixel={pixel} status=err form={form} stage=translate hr=- ms=- translate={translate_ms:.0} msg=\"{}\"",
++                    e.text()
++                );
++            }
++            Ok((ms, ps)) => {
++                // X1: the mesh's own output signature, which `E4_KNOCKOUT`
++                // names (kinds: 0 arbitrary, 3 SV_Position).
++                let sig = psv_elements(&ms.dxil)
++                    .iter()
++                    .enumerate()
++                    .map(|(id, (k, n, idx, cols))| format!("#{id}:{k}:{n}:{idx}:{cols}"))
++                    .collect::<Vec<_>>()
++                    .join(",");
++                let _ = writeln!(out, "SIG {i} mesh={mesh} {sig}");
++                let rtv = targets_array(&ps.as_ref().map_or_else(Vec::new, |p| psv_targets(&p.dxil))).1;
++                let made = make(&device, &ms, ps.as_ref(), aniso, attach_pixel, &name);
++                let rtv = if rtv.is_empty() { "-".to_owned() } else { rtv };
++                match made {
++                    Ok(took) => {
++                        ok += 1;
++                        let _ = writeln!(
++                            out,
++                            "RESULT {i} mesh={mesh} pixel={pixel} status=ok form={form} ms={:.2} translate={translate_ms:.0} rtv={rtv}",
++                            took.as_secs_f64() * 1e3
++                        );
++                    }
++                    Err((took, e)) => {
++                        err += 1;
++                        let ms = took.map_or(-1.0, |t| t.as_secs_f64() * 1e3);
++                        let text = e.text().replace('\n', " ");
++                        let _ = writeln!(
++                            out,
++                            "RESULT {i} mesh={mesh} pixel={pixel} status=err form={form} stage=create hr={} ms={ms:.2} translate={translate_ms:.0} rtv={rtv} msg=\"{text}\"",
++                            e.hresult()
++                        );
++                    }
++                }
++            }
++        }
++        let _ = out.flush();
++    }
++    let _ = writeln!(out, "END pass={pass} from={from} last={last} ok={ok} err={err}");
++    let _ = out.flush();
++    if last + 1 < pairs.len() {
++        1
++    } else {
++        0
++    }
++}
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index 4b3c282..877de20 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -60,6 +60,8 @@ mod book;
+ mod framegen;
+ #[cfg(windows)]
+ mod host;
++#[cfg(all(windows, feature = "e4-d7"))]
++pub mod e4d7;
+ #[cfg(windows)]
+ mod indirect;
+ #[cfg(windows)]
+diff --git a/crates/victory-gpu/src/pipeline/host.rs b/crates/victory-gpu/src/pipeline/host.rs
+index f337dd1..9a5dca3 100644
+--- a/crates/victory-gpu/src/pipeline/host.rs
++++ b/crates/victory-gpu/src/pipeline/host.rs
+@@ -91,6 +91,20 @@ impl Default for GraphicsState {
+     }
+ }
+ 
++/// E4 D (feature `e4-d7`): the state the offline harness gives a mesh
++/// pipeline. The title's own blend, depth and raster state was never
++/// recorded, and the crash under test is in the mesh program, which those do
++/// not shape: only the render targets come from the book (the pixel program's
++/// `PSV0` outputs), and the rest is the default above.
++#[cfg(feature = "e4-d7")]
++pub(crate) fn e4_state(targets: D3D12_RT_FORMAT_ARRAY, depth: DXGI_FORMAT) -> GraphicsState {
++    GraphicsState {
++        targets,
++        depth_format: depth,
++        ..GraphicsState::default()
++    }
++}
++
+ /// Integer render target formats: D3D12 cannot blend into them.
+ fn integer_format(f: DXGI_FORMAT) -> bool {
+     matches!(
+@@ -755,6 +769,12 @@ impl HostPipeline {
+             tracing::info!(step = "mesh output clamp", ?shaders, "mesh pipeline step");
+         }
+         let linked = match mesh.and_then(|ms| {
++            // X2b: the padded variant must keep its dummy outputs, so linking
++            // (which prunes them against the pixel) is skipped while set.
++            #[cfg(feature = "e4-pad")]
++            if std::env::var_os("E4_PAD").is_some() {
++                return None;
++            }
+             let bytes = victory_shader::emit::mesh_output_bytes(&ms.translated()?.host.dxil)?;
+             (bytes * 2 > victory_shader::emit::MESH_OUTPUT_LIMIT).then_some(ms)
+         }) {
+@@ -3518,7 +3538,7 @@ fn graphics_depth_bounds_pipeline(
+ /// "already exists"). The translation makes triangle mesh shaders only
+ /// (`mesh_prologue` refuses others), and the debug layer wants the two to
+ /// agree (1323).
+-fn mesh_pipeline(
++pub(crate) fn mesh_pipeline(
+     device: &ID3D12Device,
+     root: &ID3D12RootSignature,
+     ms: D3D12_SHADER_BYTECODE,
+@@ -3788,7 +3808,7 @@ pub(crate) fn runtime_refuses(flags: D3D12_ROOT_SIGNATURE_FLAGS) -> Option<Strin
+     }
+ }
+ 
+-fn root_signature(
++pub(crate) fn root_signature(
+     device: &ID3D12Device,
+     params: &[D3D12_ROOT_PARAMETER1],
+     samplers: &[D3D12_STATIC_SAMPLER_DESC],
+diff --git a/crates/victory-shader/Cargo.toml b/crates/victory-shader/Cargo.toml
+index 0c03ffa..a2f8dd0 100644
+--- a/crates/victory-shader/Cargo.toml
++++ b/crates/victory-shader/Cargo.toml
+@@ -16,11 +16,32 @@ zlib-rs.workspace = true
+ host = ["dep:windows"]
+ # Debugging switches (emitted-module dumps and the like).
+ diagnostics = []
++# E4 X1: knock out mesh output elements (environment `E4_KNOCKOUT`). A
++# test switch only: the title build must never enable it.
++e4-knockout = []
++# E4 X2a step 1: report where each mesh output store sits against the last
++# definition of the value it stores (a measurement; never in a title build).
++e4-stores = []
++# E4 X2a step 2: emit each mesh vertex-output store right after its value's
++# last definition instead of in the export's guard block at the end.
++e4-early-stores = []
++# E4 X3b: variant R on top of variant P, store a joined value where it is
++# computed (and each constant join edge in its pred block). Harness only.
++e4-early-stores-r = ["e4-early-stores"]
++# E4 X2b: pad a mesh shader's output signature with dummy float4 outputs
++# (`E4_PAD` = total element count), written as 0.0 by every vertex lane.
++e4-pad = []
+ 
+ [[bench]]
+ name = "guard_runs"
+ harness = false
+ 
++# E4 X2a: the store measurement calls the feature-gated API, so it builds
++# only with that feature (`cargo test` skips it otherwise).
++[[example]]
++name = "e4-stores"
++required-features = ["e4-stores"]
++
+ [target.'cfg(windows)'.dependencies]
+ windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
+ windows = { workspace = true, optional = true, features = [
+diff --git a/crates/victory-shader/examples/e4-features.rs b/crates/victory-shader/examples/e4-features.rs
+new file mode 100644
+index 0000000..0872643
+--- /dev/null
++++ b/crates/victory-shader/examples/e4-features.rs
+@@ -0,0 +1,132 @@
++//! Static features of the GFX10 program a title shader container holds, one
++//! CSV row each: the mesh shader's group size, local memory, exports,
++//! barriers, loops and instruction count. Offline only; nothing runs a title.
++//!
++//! usage: e4-features <known-shaders.bin> <list.txt>        one CSV row per line of list
++//!        e4-features <known-shaders.bin> --text <hash>     the program, instruction by instruction
++//!
++//! list.txt: "<hash> <group>", one shader per line.
++
++use std::collections::BTreeMap;
++
++fn read_book(bytes: &[u8]) -> BTreeMap<[u8; 8], (u8, Vec<u8>)> {
++    let mut out = BTreeMap::new();
++    let mut at = 0usize;
++    while at + 37 <= bytes.len() {
++        let stage = bytes[at];
++        let mut hash = [0u8; 8];
++        hash.copy_from_slice(&bytes[at + 1..at + 9]);
++        let len = u32::from_le_bytes(bytes[at + 33..at + 37].try_into().unwrap()) as usize;
++        if at + 37 + len > bytes.len() {
++            break;
++        }
++        out.entry(hash).or_insert((stage, bytes[at + 37..at + 37 + len].to_vec()));
++        at += 37 + len;
++    }
++    out
++}
++
++fn hex8(s: &str) -> [u8; 8] {
++    let mut out = [0u8; 8];
++    let b = s.as_bytes();
++    for (i, slot) in out.iter_mut().enumerate() {
++        let hi = (b.get(2 * i).copied().unwrap_or(b'0') as char).to_digit(16).unwrap_or(0);
++        let lo = (b.get(2 * i + 1).copied().unwrap_or(b'0') as char).to_digit(16).unwrap_or(0);
++        *slot = ((hi << 4) | lo) as u8;
++    }
++    out
++}
++
++fn program(container: &[u8]) -> Option<victory_shader::NativeProgram> {
++    let c = victory_shader::Container::parse(container).ok()?;
++    let part = c
++        .parts
++        .iter()
++        .find(|p| p.fourcc == victory_shader::FourCC::DXIL)?;
++    let mut programs = victory_shader::native_programs(part.data).ok()?;
++    if programs.is_empty() {
++        return None;
++    }
++    Some(programs.remove(0))
++}
++
++fn main() {
++    let args: Vec<String> = std::env::args().collect();
++    let book = std::fs::read(&args[1]).expect("book");
++    let shaders = read_book(&book);
++
++    if args[2] == "--text" {
++        let h = hex8(&args[3]);
++        let (stage, container) = shaders.get(&h).expect("hash in book");
++        let p = program(container).expect("program");
++        println!("hash={} stage={stage} wave64={} vgprs={} code={}", args[3], p.wave64, p.vgprs, p.code.len());
++        println!("io={:?}", p.io);
++        for i in victory_shader::gfx10::decode(&p.code).expect("decode") {
++            println!("{:04x}  {}", i.offset, i.text(p.wave64));
++        }
++        return;
++    }
++
++    println!("hash,group,insns,exp,exp_prim,barriers,ds_ops,scratch,loops,vgprs,code_bytes,threads,vertices,primitives,lds_bytes,wave64");
++    for line in std::fs::read_to_string(&args[2]).expect("list").lines() {
++        let mut it = line.split_whitespace();
++        let (Some(hash), Some(group)) = (it.next(), it.next()) else { continue };
++        let Some((_, container)) = shaders.get(&hex8(hash)) else {
++            eprintln!("{hash}: not in book");
++            continue;
++        };
++        let Some(p) = program(container) else {
++            eprintln!("{hash}: no program");
++            continue;
++        };
++        let Ok(insns) = victory_shader::gfx10::decode(&p.code) else {
++            eprintln!("{hash}: does not decode");
++            continue;
++        };
++        let mut exp = 0;
++        let mut prim = 0;
++        let mut barriers = 0;
++        let mut ds = 0;
++        let mut scratch = 0;
++        let mut loops = 0;
++        for i in &insns {
++            let name = i.name().unwrap_or("");
++            if name == "exp" {
++                exp += 1;
++            } else if name.starts_with("exp_") {
++                prim += 1;
++            }
++            if name.contains("barrier") {
++                barriers += 1;
++            }
++            if name.starts_with("ds_") {
++                ds += 1;
++            }
++            if name.contains("scratch") {
++                scratch += 1;
++            }
++            if name.starts_with("s_cbranch") || name == "s_branch" {
++                if let Some(target) = i.text(p.wave64).rsplit(' ').next() {
++                    if let Some(off) = target.strip_prefix("label_").and_then(|x| x.parse::<usize>().ok()) {
++                        if off <= i.offset {
++                            loops += 1;
++                        }
++                    }
++                }
++            }
++        }
++        let (threads, vertices, primitives, lds) = match &p.io {
++            victory_shader::native::StageIo::Ms(io) => {
++                (io.threads, io.max_vertices, io.max_primitives, io.lds_bytes)
++            }
++            _ => (0, 0, 0, 0),
++        };
++        println!(
++            "{hash},{group},{},{exp},{prim},{barriers},{ds},{scratch},{loops},{},{},{threads},{vertices},{primitives},{lds},{}",
++            insns.len(),
++            p.vgprs,
++            p.code.len(),
++            u8::from(p.wave64)
++        );
++    }
++}
+diff --git a/crates/victory-shader/examples/e4-offline.rs b/crates/victory-shader/examples/e4-offline.rs
+new file mode 100644
+index 0000000..817c0cb
+--- /dev/null
++++ b/crates/victory-shader/examples/e4-offline.rs
+@@ -0,0 +1,192 @@
++//! Translate containers kept in a pipeline book, offline, and print the
++//! lines a run prints for them: "shader translated" (pipeline.rs), the mesh
++//! output footprint and audit lines, and the byte-gate line (pipeline/host.rs).
++//!
++//! Nothing here touches the translator: it calls `emit::translate`,
++//! `emit::translate_linked` and the `mesh_output_*` readers exactly as the
++//! pipeline path does, with the host settings an earlier run told it (wave
++//! width, raw twins, view null slot). A mesh whose standalone footprint is
++//! over half the 32 KiB budget is linked with its pixel shader, as the
++//! pipeline path does, and the linked form is what is measured and handed
++//! over; the declared signature stays the standalone one.
++//!
++//! usage: e4-offline <known-shaders.bin> <pairs.txt> <outdir>
++//! pairs.txt: one pipeline per line, "mesh_hex pixel_hex" ("-" for no stage).
++
++use std::collections::BTreeMap;
++
++/// The book's shader records: stage, BLAKE3, length, container.
++fn read_book(bytes: &[u8]) -> BTreeMap<[u8; 8], (u8, Vec<u8>)> {
++    let mut out = BTreeMap::new();
++    let mut at = 0usize;
++    while at + 37 <= bytes.len() {
++        let stage = bytes[at];
++        let mut hash = [0u8; 8];
++        hash.copy_from_slice(&bytes[at + 1..at + 9]);
++        let len = u32::from_le_bytes(bytes[at + 33..at + 37].try_into().unwrap()) as usize;
++        if at + 37 + len > bytes.len() {
++            eprintln!("book: truncated record at {at}");
++            break;
++        }
++        out.entry(hash).or_insert((stage, bytes[at + 37..at + 37 + len].to_vec()));
++        at += 37 + len;
++    }
++    out
++}
++
++fn stage_name(stage: u8) -> &'static str {
++    ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"]
++        .get(usize::from(stage))
++        .copied()
++        .unwrap_or("vertex")
++}
++
++fn translate(hash: &str, stage: u8, container: &[u8], out: &std::path::Path) -> Option<Vec<u8>> {
++    let name = stage_name(stage);
++    match victory_shader::emit::translate(container) {
++        Ok(t) => {
++            eprintln!("{name} {hash} translated: {} bytes", t.dxil.len());
++            std::fs::write(out.join(format!("{hash}.{name}.dxil")), &t.dxil).ok();
++            println!(
++                "INFO victory_gpu::pipeline: shader translated stage=\"{name}\" hash={hash} user_data={} samplers={}",
++                t.user_data.len(),
++                t.samplers.len()
++            );
++            Some(t.dxil)
++        }
++        Err(e) => {
++            println!(
++                "INFO victory_gpu::pipeline: shader does not translate stage=\"{name}\" hash={hash} error={e}"
++            );
++            None
++        }
++    }
++}
++
++fn opt(v: Option<u64>) -> String {
++    match v {
++        Some(v) => format!("Some({v})"),
++        None => "None".to_string(),
++    }
++}
++
++fn main() {
++    let args: Vec<String> = std::env::args().collect();
++    if args.len() < 4 {
++        eprintln!("usage: e4-offline <known-shaders.bin> <pairs.txt> <outdir>");
++        std::process::exit(2);
++    }
++    let book = std::fs::read(&args[1]).expect("book");
++    let pairs = std::fs::read_to_string(&args[2]).expect("pairs");
++    let out = std::path::Path::new(&args[3]);
++    std::fs::create_dir_all(out).expect("out dir");
++
++    // What E4's run told the translator of the host (its log):
++    // "host wave lanes min=32 max=32", "host view heaps hold 2097152 views
++    // ... raw_twins=true" -> set_raw_views(2^21), set_view_heap_limit(2^21-1).
++    victory_shader::emit::set_host_max_wave(32);
++    victory_shader::emit::set_raw_views(1 << 21);
++    victory_shader::emit::set_view_heap_limit((1 << 21) - 1);
++
++    let shaders = read_book(&book);
++    eprintln!("book: {} shaders", shaders.len());
++
++    let mut lines = Vec::new();
++    for line in pairs.lines() {
++        let line = line.trim();
++        if line.is_empty() || line.starts_with('#') {
++            continue;
++        }
++        let mut it = line.split_whitespace();
++        let Some(mesh_hash) = it.next() else { continue };
++        let pixel_hash = it.next().unwrap_or("-");
++        let Some((mstage, mcontainer)) = shaders.get(&hex8(mesh_hash)) else {
++            eprintln!("mesh {mesh_hash}: not in the book");
++            continue;
++        };
++        let pixel_container = if pixel_hash == "-" {
++            None
++        } else {
++            shaders.get(&hex8(pixel_hash)).map(|(stage, c)| (*stage, c))
++        };
++        let Some(standalone) = translate(mesh_hash, *mstage, mcontainer, out) else {
++            continue;
++        };
++        let pixel_dxil = pixel_container
++            .as_ref()
++            .and_then(|(stage, c)| translate(pixel_hash, *stage, c, out));
++
++        // Over half the budget: the pair is linked and the linked, pruned
++        // mesh is measured and handed over (pipeline/host.rs, the clamp).
++        let mut handed = standalone.clone();
++        let mut linked = false;
++        // E4_FORCE_LINK: ask what linking *would* prune for a pair the run left
++        // standalone (tester-b's B(a) rows). Unset, the gate is the pipeline's own.
++        let force_link = std::env::var_os("E4_FORCE_LINK").is_some();
++        if force_link
++            || victory_shader::emit::mesh_output_bytes(&standalone)
++                .is_some_and(|bytes| bytes * 2 > victory_shader::emit::MESH_OUTPUT_LIMIT)
++        {
++            match victory_shader::emit::translate_linked(mcontainer, pixel_container.as_ref().map(|(_, c)| c.as_slice())) {
++                Ok((lm, _lp)) => {
++                    eprintln!("mesh {mesh_hash} linked: {} bytes", lm.dxil.len());
++                    std::fs::write(out.join(format!("{mesh_hash}.mesh.linked.dxil")), &lm.dxil).ok();
++                    handed = lm.dxil;
++                    linked = true;
++                }
++                Err(e) => eprintln!("mesh {mesh_hash}: no linked translation ({e}); keeping standalone"),
++            }
++        }
++        if pixel_container.is_some() && pixel_dxil.is_none() {
++            continue;
++        }
++
++        let list = if pixel_hash == "-" {
++            format!("[mesh {mesh_hash}]")
++        } else {
++            format!("[mesh {mesh_hash}, pixel {pixel_hash}]")
++        };
++        let measured = victory_shader::emit::mesh_output_bytes(&handed);
++        let derived = victory_shader::emit::mesh_output_footprint(&handed);
++        if let Some(bk) = victory_shader::emit::mesh_output_breakdown(&handed) {
++            lines.push(format!(
++                "INFO victory_gpu::pipeline::host: mesh output footprint, element by element shader={mesh_hash} breakdown={bk}"
++            ));
++        }
++        let unpruned = victory_shader::emit::mesh_output_set(&standalone);
++        let pruned = victory_shader::emit::mesh_output_set(&handed);
++        let unpruned_bytes = unpruned.as_ref().map(|s| s.bytes);
++        let pruned_bytes = pruned.as_ref().map(|s| s.bytes);
++        let store = pruned.as_ref().map(|s| s.elements.clone()).unwrap_or_default();
++        let declared = unpruned.as_ref().map(|s| s.elements.clone()).unwrap_or_default();
++        lines.push(format!(
++            "INFO victory_gpu::pipeline::host: mesh output audit shader={mesh_hash} shaders={list} keep_removed= keep_removed_count=0 unpruned_ms_bytes={} pruned_ms_bytes={} measured_ms_bytes={} derived_ms_bytes={} host_reported_bytes=34816 linked_pixel={linked} declared_payload_bytes={} store_elements={store} declared_elements={declared}",
++            opt(unpruned_bytes),
++            opt(pruned_bytes),
++            opt(measured),
++            opt(derived),
++            handed.len() as u64
++        ));
++        lines.push(format!(
++            "INFO victory_gpu::pipeline::host: mesh pipeline byte gate (derived footprint, half-budget threshold) measured_ms_bytes={} derived_ms_bytes={} host_reported_bytes=34816 pruned_ms_bytes={} linked_in_stages={linked} clamped_at_creation=false handed_over_bytes={}",
++            opt(measured),
++            opt(derived),
++            opt(pruned_bytes),
++            handed.len() as u64
++        ));
++    }
++    for line in lines {
++        println!("{line}");
++    }
++}
++
++fn hex8(s: &str) -> [u8; 8] {
++    let mut out = [0u8; 8];
++    let b = s.as_bytes();
++    for (i, slot) in out.iter_mut().enumerate() {
++        let hi = (b.get(2 * i).copied().unwrap_or(b'0') as char).to_digit(16).unwrap_or(0);
++        let lo = (b.get(2 * i + 1).copied().unwrap_or(b'0') as char).to_digit(16).unwrap_or(0);
++        *slot = ((hi << 4) | lo) as u8;
++    }
++    out
++}
+diff --git a/crates/victory-shader/examples/e4-stores.rs b/crates/victory-shader/examples/e4-stores.rs
+new file mode 100644
+index 0000000..ee681f4
+--- /dev/null
++++ b/crates/victory-shader/examples/e4-stores.rs
+@@ -0,0 +1,109 @@
++//! E4 X2a step 1: where a mesh shader's output stores sit against the last
++//! definition of the value each one stores.
++//!
++//! Translates each mesh container of a pipeline book, then prints one line per
++//! stored channel:
++//!
++//!     STORES <mesh hash>
++//!       S <element id> <channel> <definition inst> <store inst> <same block 0|1>
++//!
++//! `u32::MAX` (4294967295) means the value is not an instruction (a constant).
++//! Nothing is measured on the host: this runs the translator alone.
++//!
++//! usage: e4-stores <known-shaders.bin> <meshes.txt> [dxil dir]
++//! meshes.txt: one pair per line, "mesh_hex pixel_hex" ("-" for none); only the
++//! mesh is translated.
++
++use std::collections::BTreeMap;
++
++/// The book's shader records: stage, BLAKE3, length, container.
++fn read_book(bytes: &[u8]) -> BTreeMap<[u8; 8], (u8, Vec<u8>)> {
++    let mut out = BTreeMap::new();
++    let mut at = 0usize;
++    while at + 37 <= bytes.len() {
++        let stage = bytes[at];
++        let mut hash = [0u8; 8];
++        hash.copy_from_slice(&bytes[at + 1..at + 9]);
++        let len = u32::from_le_bytes(bytes[at + 33..at + 37].try_into().unwrap()) as usize;
++        if at + 37 + len > bytes.len() {
++            eprintln!("book: truncated record at {at}");
++            break;
++        }
++        out.entry(hash).or_insert((stage, bytes[at + 37..at + 37 + len].to_vec()));
++        at += 37 + len;
++    }
++    out
++}
++
++fn main() {
++    let args: Vec<String> = std::env::args().collect();
++    if args.len() < 3 {
++        eprintln!("usage: e4-stores <known-shaders.bin> <meshes.txt>");
++        std::process::exit(2);
++    }
++    let book = std::fs::read(&args[1]).expect("book");
++    let list = std::fs::read_to_string(&args[2]).expect("mesh list");
++    let out = args.get(3).map(std::path::PathBuf::from);
++    if let Some(dir) = &out {
++        std::fs::create_dir_all(dir).expect("out dir");
++    }
++    let shaders = read_book(&book);
++
++    // The host settings E4's run used (see examples/e4-offline.rs).
++    victory_shader::emit::set_host_max_wave(32);
++    victory_shader::emit::set_raw_views(1 << 21);
++    victory_shader::emit::set_view_heap_limit((1 << 21) - 1);
++
++    for line in list.lines() {
++        let line = line.trim();
++        if line.is_empty() || line.starts_with('#') {
++            continue;
++        }
++        let hash = line.split_whitespace().next().unwrap_or("");
++        let Some((stage, container)) = shaders.get(&hex8(hash)) else {
++            eprintln!("mesh {hash}: not in the book");
++            continue;
++        };
++        if *stage != 7 {
++            eprintln!("mesh {hash}: stage {stage}, not a mesh program");
++            continue;
++        }
++        let _ = victory_shader::emit::take_store_records();
++        #[cfg(feature = "e4-early-stores")]
++        let _ = victory_shader::emit::take_early_records();
++        println!("STORES {hash}");
++        match victory_shader::emit::translate(container) {
++            Ok(t) => {
++                if let Some(dir) = &out {
++                    std::fs::write(dir.join(format!("{hash}.mesh.dxil")), &t.dxil).ok();
++                }
++            }
++            Err(e) => {
++                println!("  error {e}");
++                continue;
++            }
++        }
++        for (elem, col, def, at, same) in victory_shader::emit::take_store_records() {
++            println!("  S {elem} {col} {def} {at} {}", u8::from(same));
++        }
++        #[cfg(feature = "e4-early-stores")]
++        for (elem, col, moved, why) in victory_shader::emit::take_early_records() {
++            match (moved, why) {
++                (Some(v), None) => println!("  E {elem} {col} moved {v}"),
++                (Some(v), Some(note)) => println!("  E {elem} {col} moved {v} {note}"),
++                (None, why) => println!("  E {elem} {col} kept {}", why.unwrap_or("?")),
++            }
++        }
++    }
++}
++
++fn hex8(s: &str) -> [u8; 8] {
++    let mut out = [0u8; 8];
++    let b = s.as_bytes();
++    for (i, slot) in out.iter_mut().enumerate() {
++        let hi = (b.get(2 * i).copied().unwrap_or(b'0') as char).to_digit(16).unwrap_or(0);
++        let lo = (b.get(2 * i + 1).copied().unwrap_or(b'0') as char).to_digit(16).unwrap_or(0);
++        *slot = ((hi << 4) | lo) as u8;
++    }
++    out
++}
+diff --git a/crates/victory-shader/src/emit/bitcode.rs b/crates/victory-shader/src/emit/bitcode.rs
+index 18e0a31..27b424c 100644
+--- a/crates/victory-shader/src/emit/bitcode.rs
++++ b/crates/victory-shader/src/emit/bitcode.rs
+@@ -228,6 +228,63 @@ pub(crate) struct Module {
+     tags: HashMap<u32, Tag>,
+ }
+ 
++#[cfg(any(feature = "e4-stores", feature = "e4-early-stores"))]
++impl Module {
++    /// Instructions emitted so far: the index the next one takes.
++    #[allow(dead_code)]
++    pub(crate) fn inst_count(&self) -> u32 {
++        self.insts.len() as u32
++    }
++
++    /// The block an instruction was emitted into (a phi or a body instruction).
++    pub(crate) fn inst_block(&self, i: u32) -> Option<usize> {
++        self.blocks
++            .iter()
++            .position(|b| b.phis.contains(&i) || b.body.contains(&i))
++    }
++
++}
++
++#[cfg(feature = "e4-early-stores")]
++impl Module {
++    /// E4 X3. Moves the instructions emitted since count `from` (the ones the
++    /// last `from..inst_count()` emitted into `block`, appended at its end) to
++    /// directly after instruction `after` in the same block.
++    pub(crate) fn place_after(&mut self, block: usize, after: u32, from: u32) {
++        let body = &mut self.blocks[block].body;
++        let Some(pos) = body.iter().position(|&i| i == after) else {
++            return;
++        };
++        let Some(at) = body.iter().position(|&i| i >= from) else {
++            return;
++        };
++        if at <= pos {
++            return;
++        }
++        let moved: Vec<u32> = body.drain(at..).collect();
++        for (k, i) in moved.into_iter().enumerate() {
++            body.insert(pos + 1 + k, i);
++        }
++    }
++
++    /// E4 X3b. Moves the instructions emitted since count `from` (appended at
++    /// the end of `block`) to the front of its body: right after the block's
++    /// last phi, where a store of a joined value goes.
++    pub(crate) fn place_body_start(&mut self, block: usize, from: u32) {
++        let body = &mut self.blocks[block].body;
++        let Some(at) = body.iter().position(|&i| i >= from) else {
++            return;
++        };
++        if at == 0 {
++            return;
++        }
++        let moved: Vec<u32> = body.drain(at..).collect();
++        for (k, i) in moved.into_iter().enumerate() {
++            body.insert(k, i);
++        }
++    }
++}
++
+ impl Module {
+     fn ty(&mut self, def: TypeDef) -> Ty {
+         if let Some(&t) = self.type_ids.get(&def) {
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index fc7f0af..a474eb6 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -48,6 +48,19 @@ enum Val {
+     Missing(Why),
+ }
+ 
++/// E4 X3b: where an early store goes in its block.
++#[cfg(feature = "e4-early-stores")]
++#[allow(dead_code)] // `End` belongs to variant R only
++#[derive(Clone, Copy)]
++enum EarlyPlace {
++    /// Right after this instruction.
++    After(u32),
++    /// Right after the block's last phi.
++    AfterPhis,
++    /// At the block's end, just before its terminator.
++    End,
++}
++
+ pub(crate) struct Lowered {
+     pub dxil: Vec<u8>,
+     /// Bit n: immediate sampler n is a comparison sampler.
+@@ -90,6 +103,121 @@ enum Stop {
+ /// arbitrary (`kind == 0`) inputs read by the paired pixel shader.
+ pub(crate) type KeptOutputs = HashMap<(String, u32), u8>;
+ 
++/// E4 X1 (`feature = "e4-knockout"`): output elements that store a constant
++/// instead of their computed value. A test switch, read once from
++/// `E4_KNOCKOUT` (comma separated): `all`, `user` (kind 0), `pos`
++/// (`SV_Position`), `NAME` or `NAME:INDEX`. Empty or unset: nothing is
++/// knocked out, so the emitted program is the one without the feature.
++#[cfg(feature = "e4-knockout")]
++mod knockout {
++    use std::collections::HashSet;
++    use std::sync::OnceLock;
++
++    fn set() -> &'static HashSet<String> {
++        static SET: OnceLock<HashSet<String>> = OnceLock::new();
++        SET.get_or_init(|| {
++            std::env::var("E4_KNOCKOUT")
++                .unwrap_or_default()
++                .split(',')
++                .map(|s| s.trim().to_ascii_uppercase())
++                .filter(|s| !s.is_empty())
++                .collect()
++        })
++    }
++
++    /// The 32-bit value a knocked-out channel stores: 0, and 1.0 for the
++    /// fourth channel of `SV_Position` (a position of `(0, 0, 0, 1)`).
++    pub(super) fn bits(kind: u8, col: u8) -> u32 {
++        if kind == 3 && col == 3 { 1.0f32.to_bits() } else { 0 }
++    }
++
++    /// Whether element `id` (`kind`, `key`) is in the set. `#N` names one
++    /// element by its id in the signature (semantic names repeat, so the
++    /// per-element halves are named this way).
++    pub(super) fn hit(id: usize, kind: u8, key: &(String, u32)) -> bool {
++        let set = set();
++        !set.is_empty()
++            && (set.contains("ALL")
++                || (kind == 0 && set.contains("USER"))
++                || (kind == 3 && set.contains("POS"))
++                || set.contains(&format!("#{id}"))
++                || set.contains(&format!("{}:{}", key.0, key.1))
++                || set.contains(key.0.as_str()))
++    }
++}
++
++/// E4 X2a step 1 (`feature = "e4-stores"`): where each mesh output store sits
++/// against the last definition of the value it stores. A measurement only:
++/// nothing here changes the emitted program.
++#[cfg(feature = "e4-stores")]
++mod stores {
++    use std::sync::Mutex;
++
++    use crate::emit::bitcode::{Module, V};
++
++    /// (element id, channel, definition instruction, store instruction,
++    /// same block). `u32::MAX` for a value that is not an instruction.
++    pub(crate) type Rec = (usize, u8, u32, u32, bool);
++
++    static RECS: Mutex<Vec<Rec>> = Mutex::new(Vec::new());
++
++    pub(super) fn record(m: &Module, elem: usize, col: u8, value: V, store: V) {
++        let def = match value {
++            V::Inst(i) => i,
++            _ => u32::MAX,
++        };
++        let at = match store {
++            V::Inst(i) => i,
++            _ => u32::MAX,
++        };
++        let same = m.inst_block(def) == m.inst_block(at);
++        RECS.lock().unwrap().push((elem, col, def, at, same));
++    }
++
++    pub(crate) fn take() -> Vec<Rec> {
++        std::mem::take(&mut *RECS.lock().unwrap())
++    }
++}
++
++/// The stores the last translation recorded (see [`stores`]), drained.
++#[cfg(feature = "e4-stores")]
++pub(crate) fn take_store_records() -> Vec<(usize, u8, u32, u32, bool)> {
++    stores::take()
++}
++
++/// E4 X3 (`feature = "e4-early-stores"`): per mesh output component, whether
++/// its store moved to its value (`None`) or stayed in the export's guard
++/// block, with the reason. A measurement only.
++#[cfg(feature = "e4-early-stores")]
++mod early {
++    use std::sync::Mutex;
++
++    /// (element id, channel, the variant that moved it, why it stayed or why
++    /// R was not used).
++    pub(crate) type Rec = (usize, u8, Option<&'static str>, Option<&'static str>);
++
++    static RECS: Mutex<Vec<Rec>> = Mutex::new(Vec::new());
++
++    pub(super) fn record(
++        elem: usize,
++        col: u8,
++        moved: Option<&'static str>,
++        why: Option<&'static str>,
++    ) {
++        RECS.lock().unwrap().push((elem, col, moved, why));
++    }
++
++    pub(crate) fn take() -> Vec<Rec> {
++        std::mem::take(&mut *RECS.lock().unwrap())
++    }
++}
++
++/// The X3 records of the last translation (see [`early`]), drained.
++#[cfg(feature = "e4-early-stores")]
++pub(crate) fn take_early_records() -> Vec<(usize, u8, Option<&'static str>, Option<&'static str>)> {
++    early::take()
++}
++
+ /// Keeps only arbitrary (`kind == 0`) signature elements whose semantic has at
+ /// least one channel read in `keep`, trimming unread leading and trailing
+ /// channels. System values (`kind != 0`) stay untouched.
+@@ -150,7 +278,10 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
+ fn lower_counted_pruned(parts: &Parts, counted: bool, keep: Option<&KeptOutputs>) -> Result<Lowered, ShaderError> {
+     let mut bad = HashMap::new();
+     loop {
+-        match Lower::new(parts, &bad, keep).run(counted) {
++        let mut lower = Lower::new(parts, &bad, keep);
++        #[cfg(feature = "e4-early-stores")]
++        lower.early_count_sites(&parts.io.exports);
++        match lower.run(counted) {
+             Ok(l) => return Ok(l),
+             Err(Stop::Retry(v, why)) => {
+                 if bad.insert(v, why).is_some() {
+@@ -433,6 +564,20 @@ struct Lower<'a> {
+     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
+     abort: Option<usize>,
++    /// X3: the spare vertex a lane the export's guard stops writes to (mesh
++    /// only; `Some` when the declared count was raised for it).
++    #[cfg(feature = "e4-early-stores")]
++    early_spare: Option<u32>,
++    /// X3: the guest blocks' reverse-postorder index.
++    #[cfg(feature = "e4-early-stores")]
++    early_index: Vec<usize>,
++    /// X3b: the store sites per (element, channel) in this program (variant R
++    /// needs one).
++    #[cfg(feature = "e4-early-stores")]
++    early_sites: HashMap<(usize, u8), usize>,
++    /// X3: the guest blocks a loop holds (computed once).
++    #[cfg(feature = "e4-early-stores")]
++    early_loops: Option<Vec<bool>>,
+ }
+ 
+ /// Iterations after which a loop is left (per entry into it), unless
+@@ -1966,6 +2111,31 @@ impl<'a> Lower<'a> {
+         let mut s = Shader::new(x.native.stage == HwStage::Ps);
+         s.inputs = x.inputs.clone();
+         s.outputs = x.outputs.clone();
++        // X2b: dummy float4 outputs up to `E4_PAD` elements in total, each in
++        // its own register row after the real ones. Nothing reads them.
++        #[cfg(feature = "e4-pad")]
++        if x.native.stage == HwStage::Ms
++            && let Ok(total) = std::env::var("E4_PAD").unwrap_or_default().parse::<usize>()
++            && total > s.outputs.len()
++        {
++            let from = s.outputs.len();
++            let base = s.outputs.iter().filter_map(|e| e.row).max().map_or(0, |r| r + 1);
++            for (k, at) in (from..total).enumerate() {
++                s.outputs.push(SigElement {
++                    name: format!("E4PAD{k}"),
++                    index: 0,
++                    kind: 0,
++                    comp: 9,
++                    interp: 0,
++                    row: Some(base + k as u32),
++                    col: 0,
++                    cols: 4,
++                    usage: 0b1111,
++                    half: false,
++                });
++            }
++            s.pad_from = Some(from);
++        }
+         if let Some(keep) = keep {
+             if x.native.stage == HwStage::Ps {
+                 prune_signature(&mut s.inputs, keep);
+@@ -2329,6 +2499,14 @@ impl<'a> Lower<'a> {
+             code_table: None,
+             counters: HashMap::new(),
+             abort: None,
++            #[cfg(feature = "e4-early-stores")]
++            early_spare: None,
++            #[cfg(feature = "e4-early-stores")]
++            early_index: Vec::new(),
++            #[cfg(feature = "e4-early-stores")]
++            early_sites: HashMap::new(),
++            #[cfg(feature = "e4-early-stores")]
++            early_loops: None,
+         }
+     }
+ 
+@@ -2959,6 +3137,13 @@ impl<'a> Lower<'a> {
+         for (n, &b) in order.iter().enumerate() {
+             self.rpo[b] = n;
+         }
++        #[cfg(feature = "e4-early-stores")]
++        {
++            self.early_index = vec![usize::MAX; p.blocks.len()];
++            for (n, &b) in order.iter().enumerate() {
++                self.early_index[b] = n;
++            }
++        }
+         for (n, &b) in order.iter().enumerate() {
+             self.block[b] = Some(if n == 0 {
+                 self.s.entry
+@@ -5398,6 +5583,19 @@ impl<'a> Lower<'a> {
+             }
+             self.s.mesh = Some(mesh);
+         }
++        // X3: one vertex past the declared count for the lanes the export's
++        // guard stops (97 with the 96 cap): no primitive names it.
++        #[cfg(feature = "e4-early-stores")]
++        {
++            let spare = mesh.max_vertices;
++            let mut up = mesh;
++            up.max_vertices += 1;
++            if fits(up) {
++                self.early_spare = Some(spare);
++                mesh = up;
++            }
++            self.s.mesh = Some(mesh);
++        }
+         let e = self.s.entry;
+         let void = self.s.t.void;
+         let (v, p) = (
+@@ -13023,6 +13221,195 @@ impl<'a> Lower<'a> {
+         if mesh && e.target == Target::Primitive {
+             return self.emit_indices(e, guard);
+         }
++        let primitive = matches!(e.target, Target::PrimitiveParam { .. });
++        // (output element, channel) per exported channel; per-primitive
++        // outputs are elements of `prims`.
++        let stores = self.store_list(e, mesh, primitive)?;
++        fn elements<'l>(l: &'l mut Lower, primitive: bool) -> &'l mut Vec<SigElement> {
++            if primitive {
++                &mut l.s.prims
++            } else {
++                &mut l.s.outputs
++            }
++        }
++        if stores
++            .iter()
++            .any(|s| s.3.is_none() && elements(self, primitive)[s.0].half)
++        {
++            return Err("a 16-bit output the stage data does not mark");
++        }
++        // X3: stores where their values are defined, to the spare vertex for
++        // the lanes the export's guard stops.
++        #[cfg(feature = "e4-early-stores")]
++        let moved = if mesh && !primitive {
++            self.early_stores(b, i, &stores, guard)?
++        } else {
++            Vec::new()
++        };
++        #[cfg(not(feature = "e4-early-stores"))]
++        let moved: Vec<(usize, u8)> = Vec::new();
++        let all_moved = !stores.is_empty() && moved.len() == stores.len();
++        // A mesh lane writes its own vertex or primitive, where it exports.
++        let at = if mesh && !all_moved {
++            let flat = self.mesh_thread();
++            let limit = if let Some(m) = self.s.mesh {
++                if primitive {
++                    m.max_primitives
++                } else {
++                    m.max_vertices
++                }
++            } else {
++                0
++            };
++            let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
++            let mesh_guard = if limit > 0 && threads > limit {
++                let lim = self.s.m.i32(limit);
++                let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
++                match guard {
++                    Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
++                    None => Some(in_bounds),
++                }
++            } else {
++                guard
++            };
++            self.begin_guarded(mesh_guard)
++        } else {
++            None
++        };
++        let (name, opcode) = match (mesh, primitive) {
++            (false, _) => ("storeOutput", 5),
++            (true, false) => ("storeVertexOutput", 171),
++            (true, true) => ("storePrimitiveOutput", 172),
++        };
++        // X4: compute every component's value first, then emit every store.
++        // The converter packs an element's component stores into one vector
++        // store, at the first component's position; a later component's
++        // conversion would then sit after that store. All values are defined
++        // here, before any store, and the stores keep their order.
++        let mut pending: Vec<(usize, u8, &'static str, V, V)> = Vec::with_capacity(stores.len());
++        for (id, col, value, half) in stores {
++            if moved.contains(&(id, col)) {
++                continue;
++            }
++            // X1: the element's own constant instead of the value it computed.
++            #[cfg(feature = "e4-knockout")]
++            let knock = {
++                let el = &(if primitive { &self.s.prims } else { &self.s.outputs })[id];
++                let key = (el.name.to_ascii_uppercase(), el.index);
++                knockout::hit(id, el.kind, &key).then(|| knockout::bits(el.kind, col))
++            };
++            #[cfg(not(feature = "e4-knockout"))]
++            let knock: Option<u32> = None;
++            let mut x = self.i32_of(value)?;
++            // X2a step 1 measures the value the export computed, before any
++            // conversion this store adds.
++            let raw = x;
++            #[cfg(not(feature = "e4-stores"))]
++            let _ = raw;
++            if let Some(bits) = knock {
++                x = self.s.m.i32(bits);
++            } else if let Some(high) = half {
++                // An f16 half, declared a 32-bit float on the host.
++                let c = self.cur;
++                if high {
++                    let k16 = self.s.m.i32(16);
++                    x = self.s.m.bin(c, Bin::LShr, x, k16);
++                }
++                let f32t = self.s.t.f32;
++                let f = self
++                    .s
++                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
++                x = self.as_int(f);
++            }
++            let el = &mut elements(self, primitive)[id];
++            el.usage |= 1 << col;
++            let (suffix, x) = match el.comp {
++                9 if knock.is_some() => (".f32", self.as_float(x)),
++                9 if half.is_some() => (".f32", self.as_float(x)),
++                9 => {
++                    let f = match self.floats.get(&value) {
++                        Some(&f) => f,
++                        None => self.as_float(x),
++                    };
++                    (".f32", f)
++                }
++                _ => (".i32", x),
++            };
++            pending.push((id, col, suffix, x, raw));
++        }
++        // The stores, in the same order, in the same guarded block.
++        for (id, col, suffix, x, raw) in pending {
++            #[cfg(not(feature = "e4-stores"))]
++            let _ = raw;
++            let mut args = vec![
++                self.s.m.i32(id as u32),
++                self.s.m.i32(0),
++                self.s.m.i8(col),
++                x,
++            ];
++            if mesh {
++                args.push(self.mesh_thread());
++            }
++            let void = self.s.t.void;
++            let st = self.s.op(
++                self.cur,
++                &format!("{name}{suffix}"),
++                Attr::NoUnwind,
++                void,
++                opcode,
++                &args,
++            );
++            #[cfg(feature = "e4-stores")]
++            if mesh && !primitive {
++                stores::record(&self.s.m, id, col, raw, st);
++            }
++            #[cfg(not(feature = "e4-stores"))]
++            let _ = st;
++        }
++        // X2b: the dummy outputs, once, where this export's own stores go, so
++        // the same lane guard and the same vertex index apply.
++        #[cfg(feature = "e4-pad")]
++        if mesh
++            && !primitive
++            && let Some(from) = self.s.pad_from.take()
++        {
++            let t = self.mesh_thread();
++            let zero = self.s.m.f32(0.0f32.to_bits());
++            for id in from..self.s.outputs.len() {
++                for col in 0..4u8 {
++                    let args = [
++                        self.s.m.i32(id as u32),
++                        self.s.m.i32(0),
++                        self.s.m.i8(col),
++                        zero,
++                        t,
++                    ];
++                    let void = self.s.t.void;
++                    self.s.op(
++                        self.cur,
++                        "storeVertexOutput.f32",
++                        Attr::NoUnwind,
++                        void,
++                        171,
++                        &args,
++                    );
++                }
++            }
++        }
++        self.end_guarded(at, &[]);
++        Ok(())
++    }
++
++    /// The (output element, channel, value, high half) an export stores, one
++    /// per exported channel; a per-primitive export's outputs are elements of
++    /// `prims`. Pure: X3b counts them before the walk to find the components
++    /// with two store sites.
++    fn store_list(
++        &self,
++        e: &Export,
++        mesh: bool,
++        primitive: bool,
++    ) -> Result<Vec<(usize, u8, Value, Option<bool>)>, Why> {
+         let param_row = |usage: Usage, row: u8| match usage {
+             // The 2020 compiler leaves a mesh program's first entry zeroed
+             // (usage "position"): its row is the one no other entry names.
+@@ -13032,7 +13419,6 @@ impl<'a> Lower<'a> {
+         // (output element, channel) per exported channel; per-primitive
+         // outputs are elements of `prims`.
+         let mut stores = Vec::new();
+-        let primitive = matches!(e.target, Target::PrimitiveParam { .. });
+         let outputs = if primitive {
+             &self.s.prims
+         } else {
+@@ -13138,100 +13524,7 @@ impl<'a> Lower<'a> {
+                 stores.push((id, col, value, None));
+             }
+         }
+-        fn elements<'l>(l: &'l mut Lower, primitive: bool) -> &'l mut Vec<SigElement> {
+-            if primitive {
+-                &mut l.s.prims
+-            } else {
+-                &mut l.s.outputs
+-            }
+-        }
+-        if stores
+-            .iter()
+-            .any(|s| s.3.is_none() && elements(self, primitive)[s.0].half)
+-        {
+-            return Err("a 16-bit output the stage data does not mark");
+-        }
+-        // A mesh lane writes its own vertex or primitive, where it exports.
+-        let at = if mesh {
+-            let flat = self.mesh_thread();
+-            let limit = if let Some(m) = self.s.mesh {
+-                if primitive {
+-                    m.max_primitives
+-                } else {
+-                    m.max_vertices
+-                }
+-            } else {
+-                0
+-            };
+-            let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
+-            let mesh_guard = if limit > 0 && threads > limit {
+-                let lim = self.s.m.i32(limit);
+-                let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
+-                match guard {
+-                    Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+-                    None => Some(in_bounds),
+-                }
+-            } else {
+-                guard
+-            };
+-            self.begin_guarded(mesh_guard)
+-        } else {
+-            None
+-        };
+-        let (name, opcode) = match (mesh, primitive) {
+-            (false, _) => ("storeOutput", 5),
+-            (true, false) => ("storeVertexOutput", 171),
+-            (true, true) => ("storePrimitiveOutput", 172),
+-        };
+-        for (id, col, value, half) in stores {
+-            let mut x = self.i32_of(value)?;
+-            if let Some(high) = half {
+-                // An f16 half, declared a 32-bit float on the host.
+-                let c = self.cur;
+-                if high {
+-                    let k16 = self.s.m.i32(16);
+-                    x = self.s.m.bin(c, Bin::LShr, x, k16);
+-                }
+-                let f32t = self.s.t.f32;
+-                let f = self
+-                    .s
+-                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+-                x = self.as_int(f);
+-            }
+-            let el = &mut elements(self, primitive)[id];
+-            el.usage |= 1 << col;
+-            let (suffix, x) = match el.comp {
+-                9 if half.is_some() => (".f32", self.as_float(x)),
+-                9 => {
+-                    let f = match self.floats.get(&value) {
+-                        Some(&f) => f,
+-                        None => self.as_float(x),
+-                    };
+-                    (".f32", f)
+-                }
+-                _ => (".i32", x),
+-            };
+-            let mut args = vec![
+-                self.s.m.i32(id as u32),
+-                self.s.m.i32(0),
+-                self.s.m.i8(col),
+-                x,
+-            ];
+-            if mesh {
+-                args.push(self.mesh_thread());
+-            }
+-            let void = self.s.t.void;
+-            self.s.op(
+-                self.cur,
+-                &format!("{name}{suffix}"),
+-                Attr::NoUnwind,
+-                void,
+-                opcode,
+-                &args,
+-            );
+-        }
+-        self.end_guarded(at, &[]);
+-        Ok(())
++        Ok(stores)
+     }
+ 
+     /// Mesh: `exp prim` as the lane's primitive. Each corner takes ten
+@@ -13292,6 +13585,435 @@ impl<'a> Lower<'a> {
+         Ok(())
+     }
+ 
++    // ---- X3: early stores ----
++
++    /// E4 X3/X3b (`feature = "e4-early-stores"`): emits each mesh vertex-output
++    /// store where the value it stores is (variant R) or right after the join
++    /// it reads (variant P), to the lane's own vertex or the spare one past
++    /// the lanes. Returns the (element, channel) pairs whose stores moved; the
++    /// rest stay in the export's guard block. Nothing moves when the declared
++    /// count left no spare vertex.
++    #[cfg(feature = "e4-early-stores")]
++    fn early_stores(
++        &mut self,
++        _b: usize,
++        _i: usize,
++        stores: &[(usize, u8, Value, Option<bool>)],
++        _guard: Option<V>,
++    ) -> Result<Vec<(usize, u8)>, Why> {
++        let mut moved = Vec::new();
++        let Some(spare) = self.early_spare else {
++            for &(id, col, _, _) in stores {
++                early::record(id, col, None, Some("no spare vertex"));
++            }
++            return Ok(moved);
++        };
++        for &(id, col, value, half) in stores {
++            let one_site = self.early_sites.get(&(id, col)).copied().unwrap_or(0) <= 1;
++            match self.early_place(id, col, value, half, spare, one_site) {
++                Ok((variant, note)) => {
++                    early::record(id, col, Some(variant), note);
++                    moved.push((id, col));
++                }
++                Err(why) => early::record(id, col, None, Some(why)),
++            }
++        }
++        Ok(moved)
++    }
++
++    /// X3b: how many stores each (element, channel) has in this program: a
++    /// component written twice has two sites, and variant R needs one.
++    #[cfg(feature = "e4-early-stores")]
++    fn early_count_sites(&mut self, exports: &[Export]) {
++        if self.x.native.stage != HwStage::Ms {
++            return;
++        }
++        for e in exports {
++            if e.compressed || matches!(e.target, Target::Primitive | Target::PrimitiveParam { .. })
++            {
++                continue;
++            }
++            let Ok(list) = self.store_list(e, true, false) else {
++                continue;
++            };
++            for (id, col, _, _) in list {
++                *self.early_sites.entry((id, col)).or_insert(0) += 1;
++            }
++        }
++    }
++
++    /// X3b: one component's store, variant P or R (see [`Self::early_place`]).
++    #[cfg(feature = "e4-early-stores")]
++    fn early_place(
++        &mut self,
++        id: usize,
++        col: u8,
++        value: Value,
++        half: Option<bool>,
++        spare: u32,
++        one_site: bool,
++    ) -> Result<(&'static str, Option<&'static str>), &'static str> {
++        #[cfg(feature = "e4-early-stores-r")]
++        {
++            match self.early_r(id, col, value, half, spare, one_site) {
++                Ok(()) => return Ok(("R", None)),
++                Err(why) => {
++                    self.early_p(id, col, value, half, spare)?;
++                    return Ok(("P", Some(why)));
++                }
++            }
++        }
++        #[cfg(not(feature = "e4-early-stores-r"))]
++        {
++            let _ = one_site;
++            self.early_p(id, col, value, half, spare)?;
++            Ok(("P", None))
++        }
++    }
++
++    /// Variant P (tester-b's `20260909T025959Z` rule): the joined value, stored
++    /// right after the join block's last phi (never between two phis), or
++    /// after the instruction that computes it. One store site per component.
++    #[cfg(feature = "e4-early-stores")]
++    fn early_p(
++        &mut self,
++        id: usize,
++        col: u8,
++        value: Value,
++        half: Option<bool>,
++        spare: u32,
++    ) -> Result<(), &'static str> {
++        let place = self.early_where(value)?;
++        self.early_store(place, id, col, value, half, spare)
++    }
++
++    /// Variant R (`e4-early-stores-r`, on top of P): the value where it is
++    /// computed, and each constant join edge just before its pred block's
++    /// terminator. Needs one store site per component (each lane stores once)
++    /// and the flat vertex index.
++    #[cfg(feature = "e4-early-stores-r")]
++    fn early_r(
++        &mut self,
++        id: usize,
++        col: u8,
++        value: Value,
++        half: Option<bool>,
++        spare: u32,
++        one_site: bool,
++    ) -> Result<(), &'static str> {
++        if !one_site {
++            return Err("two store sites");
++        }
++        let Some(&(pb, pi)) = self.phi_at.get(&value) else {
++            return Err("not a join");
++        };
++        let args = self.x.p.blocks[pb].phis[pi].args.clone();
++        let preds = self.x.p.blocks[pb].preds.clone();
++        if args.len() != preds.len() {
++            return Err("a join without its edges");
++        }
++        let mut computed = None;
++        let mut consts = Vec::new();
++        for (&a, &pred) in args.iter().zip(&preds) {
++            match self.early_kind(a) {
++                2 => {
++                    if computed.replace((pred, a)).is_some() {
++                        return Err("two computed incoming values");
++                    }
++                }
++                1 => consts.push((pred, a)),
++                _ => return Err("a join edge neither computed nor constant"),
++            }
++        }
++        let Some((edge, v)) = computed else {
++            return Err("a join of constants");
++        };
++        // A constant edge stores in the block only that edge reaches: the
++        // lowered edge block (the join has several preds), or the pred block
++        // itself when the join is its only successor. The value's edge does
++        // not store at the join, so it needs no such block.
++        for &(pred, _) in &consts {
++            if !self.early_edge_only(pred, pb) {
++                return Err("a join pred with another successor");
++            }
++            if self.early_edge_block(pred, pb).is_none() {
++                return Err("a join edge block not emitted");
++            }
++        }
++        let Some(&db) = self.def_block.get(&v) else {
++            return Err("a value not one instruction");
++        };
++        if self.early_block_loops(db) {
++            return Err("defined in a loop");
++        }
++        if !self.early_through(db, edge, pb) {
++            return Err("a path skips the join edge");
++        }
++        let place = self.early_where(v)?;
++        self.early_store(place, id, col, v, half, spare)?;
++        for &(pred, c) in &consts {
++            let host = self.early_edge_block(pred, pb).expect("checked above");
++            self.early_store((host, EarlyPlace::End), id, col, c, half, spare)?;
++        }
++        Ok(())
++    }
++
++    /// X3b: whether the join is the only successor of `pred`'s edge (a
++    /// lowered edge block of its own, or the guest block's only target).
++    #[cfg(feature = "e4-early-stores-r")]
++    fn early_edge_only(&self, pred: usize, join: usize) -> bool {
++        self.edges.contains_key(&(pred, join))
++            || self.x.p.blocks[pred].exit.successors() == [join]
++    }
++
++    /// X3b: the DXIL block that runs only on the edge `pred` -> `join`: the
++    /// lowered edge block, else the block the pred's own code ends in.
++    #[cfg(feature = "e4-early-stores-r")]
++    fn early_edge_block(&self, pred: usize, join: usize) -> Option<usize> {
++        self.edges
++            .get(&(pred, join))
++            .copied()
++            .or(self.tail[pred].or(self.block[pred]))
++    }
++
++    /// X3b: where the value's own store goes: right after its instruction, or
++    /// after the last phi of its block when the value is a join.
++    #[cfg(feature = "e4-early-stores")]
++    fn early_where(&mut self, value: Value) -> Result<(usize, EarlyPlace), &'static str> {
++        // Variant P takes the join where it is, loop or not (tester-b's placement
++        // rule); variant R is the one that needs a block outside a loop.
++        let phi = self.phi_at.contains_key(&value);
++        let ir = match self.vals.get(&value) {
++            Some(&Val::I32(V::Inst(j))) | Some(&Val::Bit(V::Inst(j))) => j,
++            _ => return Err("not one instruction"),
++        };
++        let Some(ir_block) = self.s.m.inst_block(ir) else {
++            return Err("an unplaced value");
++        };
++        let place = if phi { EarlyPlace::AfterPhis } else { EarlyPlace::After(ir) };
++        Ok((ir_block, place))
++    }
++
++    /// X3b: emits one store into `ir_block` and splices it where it belongs.
++    /// The index is the lane's own vertex, or the spare one past the lanes.
++    #[cfg(feature = "e4-early-stores")]
++    fn early_store(
++        &mut self,
++        (ir_block, place): (usize, EarlyPlace),
++        id: usize,
++        col: u8,
++        value: Value,
++        half: Option<bool>,
++        spare: u32,
++    ) -> Result<(), &'static str> {
++        let saved = self.cur;
++        self.cur = ir_block;
++        let from = self.s.m.inst_count();
++        let idx = self.early_idx(ir_block, spare);
++        let r = self.early_vertex_store(id, col, value, half, idx);
++        self.cur = saved;
++        if self.s.m.inst_count() > from {
++            match place {
++                EarlyPlace::After(a) => self.s.m.place_after(ir_block, a, from),
++                EarlyPlace::AfterPhis => self.s.m.place_body_start(ir_block, from),
++                EarlyPlace::End => {}
++            }
++        }
++        r
++    }
++
++    /// X3b: `select(flat < maxV, flat, spare)`: the lane's own vertex, or the
++    /// one past the declared count for a lane no export names.
++    #[cfg(feature = "e4-early-stores")]
++    fn early_idx(&mut self, ir_block: usize, spare: u32) -> V {
++        let flat = self.mesh_thread();
++        let threads = self.s.threads.map_or(u32::MAX, |t| t[0]);
++        if threads > spare {
++            let lim = self.s.m.i32(spare);
++            let inside = self.s.m.cmp(ir_block, pred::IULT, flat, lim);
++            let sp = self.s.m.i32(spare);
++            self.s.m.select(ir_block, inside, flat, sp)
++        } else {
++            flat
++        }
++    }
++
++    /// X3b: 0 when the value is neither, 1 for a constant, 2 for a computed
++    /// value (an instruction or a join).
++    #[cfg(feature = "e4-early-stores-r")]
++    fn early_kind(&self, v: Value) -> u8 {
++        match self.vals.get(&v) {
++            Some(&Val::I32(V::Const(_))) | Some(&Val::Bit(V::Const(_))) => 1,
++            Some(&Val::I32(V::Inst(_))) | Some(&Val::Bit(V::Inst(_))) => 2,
++            _ => 0,
++        }
++    }
++
++    /// X3b: whether guest block `b` is in a loop.
++    #[cfg(feature = "e4-early-stores")]
++    #[allow(dead_code)] // variant R only
++
++    fn early_block_loops(&mut self, b: usize) -> bool {
++        self.early_loops()[b]
++    }
++
++    /// X3: the guest blocks a loop holds (a natural loop: entered by a back
++    /// edge, the blocks reachable from its header that reach its latch).
++    #[cfg(feature = "e4-early-stores")]
++    #[allow(dead_code)] // variant R only
++
++    fn early_loops(&mut self) -> &[bool] {
++        if self.early_loops.is_none() {
++            let n = self.x.p.blocks.len();
++            let succ: Vec<Vec<usize>> = (0..n)
++                .map(|b| {
++                    (0..n)
++                        .filter(|&t| self.x.p.blocks[t].preds.contains(&b))
++                        .collect()
++                })
++                .collect();
++            let mut loops = vec![false; n];
++            for u in 0..n {
++                for &t in &succ[u] {
++                    if self.early_index[t] > self.early_index[u] {
++                        continue;
++                    }
++                    let fwd = Self::reach_from(&succ, t);
++                    let back = Self::reach_from(&succ, u);
++                    for b in 0..n {
++                        if fwd[b] && back[b] {
++                            loops[b] = true;
++                        }
++                    }
++                }
++            }
++            self.early_loops = Some(loops);
++        }
++        self.early_loops.as_deref().expect("set above")
++    }
++
++    /// X3: the blocks reachable from `from` (itself included).
++    #[cfg(feature = "e4-early-stores")]
++    #[allow(dead_code)] // variant R only
++
++    fn reach_from(succ: &[Vec<usize>], from: usize) -> Vec<bool> {
++        let mut seen = vec![false; succ.len()];
++        let mut stack = vec![from];
++        seen[from] = true;
++        while let Some(b) = stack.pop() {
++            for &t in &succ[b] {
++                if !seen[t] {
++                    seen[t] = true;
++                    stack.push(t);
++                }
++            }
++        }
++        seen
++    }
++
++    /// X3b: whether every path from `from` passes `through` before reaching
++    /// the join or a return (a cycle on the way does not count as passing).
++    #[cfg(feature = "e4-early-stores-r")]
++    fn early_through(&self, from: usize, through: usize, join: usize) -> bool {
++        let n = self.x.p.blocks.len();
++        let succ: Vec<Vec<usize>> = (0..n).map(|b| self.x.p.blocks[b].exit.successors()).collect();
++        let mut state = vec![0u8; n];
++        Self::through_all(&succ, from, through, join, &mut state)
++    }
++
++    #[cfg(feature = "e4-early-stores-r")]
++    fn through_all(
++        succ: &[Vec<usize>],
++        b: usize,
++        through: usize,
++        join: usize,
++        state: &mut [u8],
++    ) -> bool {
++        if b == through {
++            return true;
++        }
++        if b == join {
++            return false;
++        }
++        match state[b] {
++            1 => return false,
++            2 => return true,
++            _ => {}
++        }
++        state[b] = 1;
++        if succ[b].is_empty() {
++            state[b] = 2;
++            return false;
++        }
++        let ok = succ[b]
++            .iter()
++            .all(|&t| Self::through_all(succ, t, through, join, state));
++        state[b] = 2;
++        ok
++    }
++
++    /// X3: one mesh vertex-output store at `idx`, with the conversions the
++    /// export's own store makes.
++    #[cfg(feature = "e4-early-stores")]
++    fn early_vertex_store(
++        &mut self,
++        id: usize,
++        col: u8,
++        value: Value,
++        half: Option<bool>,
++        idx: V,
++    ) -> Result<(), &'static str> {
++        let raw = self.i32_of(value).map_err(|_| "not a number")?;
++        #[cfg(feature = "e4-knockout")]
++        let knock = {
++            let el = &self.s.outputs[id];
++            let key = (el.name.to_ascii_uppercase(), el.index);
++            knockout::hit(id, el.kind, &key).then(|| knockout::bits(el.kind, col))
++        };
++        #[cfg(not(feature = "e4-knockout"))]
++        let knock: Option<u32> = None;
++        let mut x = raw;
++        if let Some(bits) = knock {
++            x = self.s.m.i32(bits);
++        } else if let Some(high) = half {
++            let c = self.cur;
++            if high {
++                let k16 = self.s.m.i32(16);
++                x = self.s.m.bin(c, Bin::LShr, x, k16);
++            }
++            let f32t = self.s.t.f32;
++            let f = self.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
++            x = self.as_int(f);
++        }
++        let comp = self.s.outputs[id].comp;
++        self.s.outputs[id].usage |= 1 << col;
++        let (suffix, x) = match comp {
++            9 => (".f32", self.as_float(x)),
++            _ => (".i32", x),
++        };
++        let args = [
++            self.s.m.i32(id as u32),
++            self.s.m.i32(0),
++            self.s.m.i8(col),
++            x,
++            idx,
++        ];
++        let void = self.s.t.void;
++        let st = self.s.op(
++            self.cur,
++            &format!("storeVertexOutput{suffix}"),
++            Attr::NoUnwind,
++            void,
++            171,
++            &args,
++        );
++        #[cfg(feature = "e4-stores")]
++        stores::record(&self.s.m, id, col, raw, st);
++        #[cfg(not(feature = "e4-stores"))]
++        let _ = st;
++        Ok(())
++    }
++
+     /// The per-vertex arbitrary row no mesh output entry names but one
+     /// (the 2020 compiler's zeroed entry).
+     fn unnamed_row(&self) -> Option<u8> {
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 30b48fd..7ec0929 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -415,6 +415,22 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+     }
+ }
+ 
++/// E4 X2a step 1 (`feature = "e4-stores"`): the mesh output stores the last
++/// translation made, as (element id, channel, definition instruction, store
++/// instruction, same block), drained. A measurement; see `lower::stores`.
++#[cfg(feature = "e4-stores")]
++pub fn take_store_records() -> Vec<(usize, u8, u32, u32, bool)> {
++    lower::take_store_records()
++}
++
++/// E4 X3/X3b (`feature = "e4-early-stores"`): the mesh output components the
++/// last translation moved or kept, drained: (element, channel, the variant
++/// that moved it, why it stayed or why R was not used).
++#[cfg(feature = "e4-early-stores")]
++pub fn take_early_records() -> Vec<(usize, u8, Option<&'static str>, Option<&'static str>)> {
++    lower::take_early_records()
++}
++
+ /// Combined vertex + primitive output byte size of an emitted mesh shader
+ /// container (`None` for non-mesh containers or malformed headers).
+ pub fn mesh_output_bytes(dxil: &[u8]) -> Option<u64> {
+diff --git a/crates/victory-shader/src/emit/shader.rs b/crates/victory-shader/src/emit/shader.rs
+index 450d135..cda75d0 100644
+--- a/crates/victory-shader/src/emit/shader.rs
++++ b/crates/victory-shader/src/emit/shader.rs
+@@ -231,6 +231,10 @@ pub(crate) struct Shader {
+     pub outputs: Vec<SigElement>,
+     /// A mesh shader's per-primitive outputs.
+     pub prims: Vec<SigElement>,
++    /// E4 X2b (`feature = "e4-pad"`): where the dummy padded outputs start,
++    /// while they are still to be stored.
++    #[cfg(feature = "e4-pad")]
++    pub pad_from: Option<usize>,
+     /// A mesh shader (`threads` is its thread-group size).
+     pub mesh: Option<Mesh>,
+     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
+@@ -296,6 +300,8 @@ impl Shader {
+             inputs: Vec::new(),
+             outputs: Vec::new(),
+             prims: Vec::new(),
++            #[cfg(feature = "e4-pad")]
++            pad_from: None,
+             mesh: None,
+             geometry: None,
+             user_data: 0,
+-- 
+2.54.0 (Apple Git-157)
+

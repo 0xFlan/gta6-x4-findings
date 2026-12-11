@@ -1,0 +1,203 @@
+From a1f5216db25df867fd8b73cbc44d35172b86050a Mon Sep 17 00:00:00 2001
+From: Contributor <contributor@example.invalid>
+Date: Thu, 10 Dec 2026 22:38:55 -0800
+Subject: [PATCH 1/3] L1: rename third-party agent instructions to *.untrusted
+
+AGENTS.md and CLAUDE.md are third-party agent instructions; nothing in this
+workspace follows them.
+---
+ AGENTS.md => AGENTS.md.untrusted | 0
+ 1 file changed, 0 insertions(+), 0 deletions(-)
+ rename AGENTS.md => AGENTS.md.untrusted (100%)
+
+diff --git a/AGENTS.md b/AGENTS.md.untrusted
+similarity index 100%
+rename from AGENTS.md
+rename to AGENTS.md.untrusted
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 3ee6187ee5d509a276fd21ba9621f3418875823d Mon Sep 17 00:00:00 2001
+From: Contributor <contributor@example.invalid>
+Date: Thu, 10 Dec 2026 22:39:41 -0800
+Subject: [PATCH 2/3] L1: port X4 store order, add LARP_STORE_ORDER=old and
+ LARP_SKIP_REPLACE_BUILD
+
+The export store loop defines every component's value before any store (X4);
+LARP_STORE_ORDER=old keeps the interleaved order. LARP_SKIP_REPLACE_BUILD=1
+skips the dxc step (there is no dxc on this Mac); run with LARP_SHADER_REPLACE=0.
+---
+ apps/larp/build.rs                   |  9 +++++
+ crates/larp-shader/src/emit/lower.rs | 54 +++++++++++++++++++---------
+ 2 files changed, 46 insertions(+), 17 deletions(-)
+
+diff --git a/apps/larp/build.rs b/apps/larp/build.rs
+index 813e4cfd..4b38d974 100644
+--- a/apps/larp/build.rs
++++ b/apps/larp/build.rs
+@@ -189,6 +189,15 @@ fn parallel_jobs() -> usize {
+ }
+ 
+ fn replacements() {
++    // L1: no dxc on this machine. `LARP_SKIP_REPLACE_BUILD=1` compiles nothing
++    // and prints a warning; the layer must run with `LARP_SHADER_REPLACE=0`.
++    println!("cargo:rerun-if-env-changed=LARP_SKIP_REPLACE_BUILD");
++    if std::env::var_os("LARP_SKIP_REPLACE_BUILD").is_some() {
++        println!(
++            "cargo:warning=LARP_SKIP_REPLACE_BUILD=1: replacement shaders were not compiled; run with LARP_SHADER_REPLACE=0"
++        );
++        return;
++    }
+     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+     let shaders = repo.join("shaders");
+     let sources = shaders.join("replace");
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 051b66c3..75ffadee 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -14523,6 +14523,28 @@ impl<'a> Lower<'a> {
+         Ok(())
+     }
+ 
++    /// L1 X4: one export component's store, in the current guarded block.
++    fn put_export(&mut self, name: &str, opcode: u32, mesh: bool, id: usize, col: u8, suffix: &str, x: V) {
++        let mut args = vec![
++            self.s.m.i32(id as u32),
++            self.s.m.i32(0),
++            self.s.m.i8(col),
++            x,
++        ];
++        if mesh {
++            args.push(self.mesh_thread());
++        }
++        let void = self.s.t.void;
++        self.s.op(
++            self.cur,
++            &format!("{name}{suffix}"),
++            Attr::NoUnwind,
++            void,
++            opcode,
++            &args,
++        );
++    }
++
+     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
+         let e = *self
+             .exports
+@@ -14718,6 +14740,14 @@ impl<'a> Lower<'a> {
+             (true, false) => ("storeVertexOutput", 171),
+             (true, true) => ("storePrimitiveOutput", 172),
+         };
++        // L1 X4: define every component's value first, then emit every store.
++        // The converter packs one element's component stores into a single
++        // vector store at the first component's position, so a later
++        // component's conversion must not sit after that store: Apple's
++        // compiler then fails on the AIR. `LARP_STORE_ORDER=old` keeps the
++        // interleaved order (the pre-X4 behaviour).
++        let old_order = std::env::var("LARP_STORE_ORDER").is_ok_and(|v| v.eq_ignore_ascii_case("old"));
++        let mut pending: Vec<(usize, u8, &'static str, V)> = Vec::with_capacity(stores.len());
+         for (id, col, value, half) in stores {
+             let mut x = self.i32_of(value)?;
+             if let Some(high) = half {
+@@ -14746,24 +14776,14 @@ impl<'a> Lower<'a> {
+                 }
+                 _ => (".i32", x),
+             };
+-            let mut args = vec![
+-                self.s.m.i32(id as u32),
+-                self.s.m.i32(0),
+-                self.s.m.i8(col),
+-                x,
+-            ];
+-            if mesh {
+-                args.push(self.mesh_thread());
++            if old_order {
++                self.put_export(name, opcode, mesh, id, col, suffix, x);
++            } else {
++                pending.push((id, col, suffix, x));
+             }
+-            let void = self.s.t.void;
+-            self.s.op(
+-                self.cur,
+-                &format!("{name}{suffix}"),
+-                Attr::NoUnwind,
+-                void,
+-                opcode,
+-                &args,
+-            );
++        }
++        for (id, col, suffix, x) in pending {
++            self.put_export(name, opcode, mesh, id, col, suffix, x);
+         }
+         self.end_guarded(at, &[]);
+         Ok(())
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 896b2baacab0ad07754ea29ae227c798f55047d5 Mon Sep 17 00:00:00 2001
+From: Contributor <contributor@example.invalid>
+Date: Thu, 10 Dec 2026 22:48:44 -0800
+Subject: [PATCH 3/3] L1: LARP_TRANSLATE_SAVE for the offline batch
+
+larp translate has no DXIL output of its own (LARP_SHADER_SAVE is the live
+pipeline path). This switch writes each emitted program as
+<container id>.<stage>.dxil before any replacement, so one run per store order
+gives the pair list's files.
+---
+ apps/larp/src/translate.rs | 24 ++++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/apps/larp/src/translate.rs b/apps/larp/src/translate.rs
+index c1583fe5..05ee7aba 100644
+--- a/apps/larp/src/translate.rs
++++ b/apps/larp/src/translate.rs
+@@ -167,6 +167,11 @@ struct Checks {
+     host: Option<(Host, emit::HostShader)>,
+ }
+ 
++/// L1: `LARP_TRANSLATE_SAVE=<dir>` writes each emitted program as
++/// `<container file stem>.<stage>.dxil` (the console hash, so the names line up
++/// with a pair list). The batch has no other output for the DXIL.
++static SAVE_STEM: Mutex<Option<String>> = Mutex::new(None);
++
+ pub fn run(
+     paths: Vec<PathBuf>,
+     validate: bool,
+@@ -330,6 +335,7 @@ fn translate(
+     t: &mut Tally,
+     checks: &mut Checks,
+ ) {
++    *SAVE_STEM.lock().unwrap() = path.file_stem().map(|s| s.to_string_lossy().into_owned());
+     let example = || format!("{}{}", path.display(), source.label());
+     let Some(bytes) = source.bytes() else {
+         return t.fail("corrupt record".into(), example);
+@@ -484,6 +490,24 @@ fn translate_program(
+                     Ok(mut shader) => {
+                         *counter(t, p.stage, 1) += 1;
+                         emitted = true;
++                        // L1: the emitted DXIL, before any replacement swaps it.
++                        if let Some(dir) = std::env::var_os("LARP_TRANSLATE_SAVE")
++                            && let Some(stage) = shader_replace::stage_name(shader.stage)
++                        {
++                            let dir = std::path::PathBuf::from(dir);
++                            let _ = std::fs::create_dir_all(&dir);
++                            let stem = SAVE_STEM
++                                .lock()
++                                .unwrap()
++                                .clone()
++                                .unwrap_or_else(|| hash.to_owned());
++                            // `<id>.<stage>.cdxil` -> `<id>`; the stage is added back below.
++                            let stem = stem.split('.').next().unwrap_or(&stem).to_owned();
++                            let _ = std::fs::write(
++                                dir.join(format!("{stem}.{stage}.dxil")),
++                                &shader.dxil,
++                            );
++                        }
+                         // Kills whose killed lanes go on with their quad.
+                         let [by_quad, on] = emit::live_quads_lowered();
+                         if by_quad + on > 0 {
+-- 
+2.54.0 (Apple Git-157)
+
